@@ -48,38 +48,75 @@ void __stdcall printf(const char * format, ...) {
 #include <stdio.h>
 #endif /* USE_STD */
 
+/* constraint 1: exclude r/w */
 static HANDLE g_rwMutex = NULL;
-static CRITICAL_SECTION g_critRead;
-static CRITICAL_SECTION g_critWrite;
-static LONG g_semReaders = 0;
-static LONG g_semWriters = 0;
 
+/* constraint 2: never more than three */
+static HANDLE g_semReaders = NULL;
+static HANDLE g_semWriters = NULL;
+
+/* constraint 3: fairness */
+static HANDLE g_readMutex = NULL;
+static HANDLE g_writeMutex = NULL;
+static LONG g_countReaders = 0;
+static LONG g_countWriters = 0;
+
+/* additional logic to prevent deadlock when readers and writers are non-symmetric */
+static LONG g_extReaders = 0;
+static LONG g_extWriters = 0;
+
+/* count number of executions */
 static INT g_n;
+static LONG g_counter = 0;
+static LONG g_reads = 0;
+static LONG g_writes = 0;
 
 VOID SpecialReaderExec(DWORD readerId) {
-    EnterCriticalSection(&g_critRead);
-    if (++g_semReaders == 1) {
+    InterlockedIncrement(&g_extReaders);
+    WaitForSingleObject(g_semReaders, INFINITE);
+    WaitForSingleObject(g_readMutex, INFINITE);
+    g_countReaders++;
+#ifdef DEBUG
+    printf("[DEBUG] SpecialReader::Crit g_countReaders=%d.\n", g_countReaders);
+#endif
+    if (g_countReaders == 1) {
         WaitForSingleObject(g_rwMutex, INFINITE);
+#ifdef DEBUG
         printf("[DEBUG] SpecialReader::RWLock Acquire.\n");
+#endif
     }
-    LeaveCriticalSection(&g_critRead);
+    ReleaseMutex(g_readMutex);
     /* execute a reader */
     printf("[EXEC] SpecialReader::Execute with id %u.\n", readerId);
-    EnterCriticalSection(&g_critRead);
-    if (--g_semReaders == 0) {
+    InterlockedIncrement(&g_reads);
+    WaitForSingleObject(g_readMutex, INFINITE);
+    g_countReaders--;
+    if (g_extWriters > 0)
+        ReleaseSemaphore(g_semWriters, 1, NULL);
+    else
+        ReleaseSemaphore(g_semReaders, 1, NULL);
+    if (g_countReaders == 0) {
         ReleaseSemaphore(g_rwMutex, 1, NULL);
+#ifdef DEBUG
         printf("[DEBUG] SpecialReader::RWLock Release.\n");
+#endif
     }
-    LeaveCriticalSection(&g_critRead);
+    ReleaseMutex(g_readMutex);
+    InterlockedDecrement(&g_extReaders);
 }
 
 DWORD WINAPI SpecialReaderFunc(LPVOID param) {
     DWORD readerId = (DWORD) param;
-    INT i;
+    LONG i;
 
     printf("[INFO] SpecialReader::Enter with id %u.\n", readerId);
 
-    for (i = 0; i < g_n; i++) {
+    while (TRUE) {
+        i = InterlockedIncrement(&g_counter);
+        if (i > g_n) {
+            InterlockedDecrement(&g_counter);
+            break; 
+        }
         SpecialReaderExec(readerId);
     }
 
@@ -88,29 +125,51 @@ DWORD WINAPI SpecialReaderFunc(LPVOID param) {
 }
 
 VOID SpecialWriterExec(DWORD writerId) {
-    EnterCriticalSection(&g_critWrite);
-    if (++g_semWriters == 1) {
+    InterlockedIncrement(&g_extWriters);
+    WaitForSingleObject(g_semWriters, INFINITE);
+    WaitForSingleObject(g_writeMutex, INFINITE);
+    g_countWriters++;
+#ifdef DEBUG
+    printf("[DEBUG] SpecialWriter::Crit g_countWriters=%d.\n", g_countWriters);
+#endif
+    if (g_countWriters == 1) {
         WaitForSingleObject(g_rwMutex, INFINITE);
+#ifdef DEBUG
         printf("[DEBUG] SpecialWriter::RWLock Acquire.\n");
+#endif
     }
-    LeaveCriticalSection(&g_critWrite);
-    /* execute a writer */
+    ReleaseMutex(g_writeMutex);
+    /* execute a reader */
     printf("[EXEC] SpecialWriter::Execute with id %u.\n", writerId);
-    EnterCriticalSection(&g_critWrite);
-    if (--g_semWriters == 0) {
+    InterlockedIncrement(&g_writes);
+    WaitForSingleObject(g_writeMutex, INFINITE);
+    g_countWriters--;
+    if (g_extReaders > 0)
+        ReleaseSemaphore(g_semReaders, 1, NULL);
+    else
+        ReleaseSemaphore(g_semWriters, 1, NULL);
+    if (g_countWriters == 0) {
         ReleaseSemaphore(g_rwMutex, 1, NULL);
-        printf("[DEBUG] SpecialReader::RWLock Release.\n");
+#ifdef DEBUG
+        printf("[DEBUG] SpecialWriter::RWLock Release.\n");
+#endif
     }
-    LeaveCriticalSection(&g_critWrite);
+    ReleaseMutex(g_writeMutex);
+    InterlockedDecrement(&g_extWriters);
 }
 
 DWORD WINAPI SpecialWriterFunc(LPVOID param) {
     DWORD writerId = (DWORD) param;
-    INT i;
+    LONG i;
 
     printf("[INFO] SpecialWriter::Enter with id %u.\n", writerId);
 
-    for (i = 0; i < g_n; i++) {
+    while (TRUE) {
+        i = InterlockedIncrement(&g_counter);
+        if (i > g_n) {
+            InterlockedDecrement(&g_counter);
+            break; 
+        }
         SpecialWriterExec(writerId);
     }
 
@@ -123,9 +182,10 @@ int __cdecl main() {
     LPSTR szArg;
     INT nArgs;
     INT bufSize;
-    INT i, t;
+
+    INT i;
+
     HANDLE *hReaders, *hWriters;
-    /* problem requirements */
     INT numReaders, numWriters;
 
     szArglist = CommandLineToArgvW(GetCommandLineW(), &nArgs);
@@ -139,8 +199,8 @@ int __cdecl main() {
         szArg = (LPSTR) LocalAlloc(LMEM_FIXED, (SIZE_T) bufSize);
         if (szArg == NULL)
             Exit();
-        t = WideCharToMultiByte(CP_ACP, 0, szArglist[0], -1, szArg, bufSize, NULL, NULL);
-        if (t == 0)
+        i = WideCharToMultiByte(CP_ACP, 0, szArglist[0], -1, szArg, bufSize, NULL, NULL);
+        if (!i)
             Exit();
         printf("Usage: %s <number of readers> <number of writers> <n>", szArg);
         LocalFree(szArg);
@@ -155,8 +215,10 @@ int __cdecl main() {
     hWriters = (HANDLE*) LocalAlloc(LMEM_FIXED, sizeof(HANDLE) * numWriters);
 
     g_rwMutex = CreateSemaphoreA(NULL, 1, 1, NULL);
-    InitializeCriticalSection(&g_critRead);
-    InitializeCriticalSection(&g_critWrite);
+    g_readMutex = CreateMutex(NULL, FALSE, NULL);
+    g_writeMutex = CreateMutex(NULL, FALSE, NULL);
+    g_semReaders = CreateSemaphoreA(NULL, 2, 3, NULL);
+    g_semWriters = CreateSemaphoreA(NULL, 1, 3, NULL);
 
     for (i = 0; i < numReaders; i++)
         hReaders[i] = CreateThread(NULL,
@@ -180,9 +242,13 @@ int __cdecl main() {
     for (i = 0; i < numWriters; i++) 
         WaitForSingleObject(hWriters[i], INFINITE);
 
+    printf("[INFO] Completed %ld reads and %ld writes, for a total of %ld\n", g_reads, g_writes, g_counter);
+
     CloseHandle(g_rwMutex);
-    DeleteCriticalSection(&g_critRead);
-    DeleteCriticalSection(&g_critWrite);
+    CloseHandle(g_readMutex);
+    CloseHandle(g_writeMutex);
+    CloseHandle(g_semReaders);
+    CloseHandle(g_semWriters);
     LocalFree(szArglist);
     return 0;
 }
