@@ -58,6 +58,8 @@ static HANDLE g_semWriters = NULL;
 /* constraint 3: fairness */
 static HANDLE g_readMutex = NULL;
 static HANDLE g_writeMutex = NULL;
+static HANDLE g_semTurnstileReaders = NULL;
+static HANDLE g_semTurnstileWriters = NULL;
 static LONG g_countReaders = 0;
 static LONG g_countWriters = 0;
 
@@ -66,13 +68,13 @@ static LONG g_extReaders = 0;
 static LONG g_extWriters = 0;
 
 /* count number of executions */
-static INT g_n;
-static LONG g_counter = 0;
+static INT g_n, g_numReaders, g_numWriters;
 static LONG g_reads = 0;
 static LONG g_writes = 0;
 
 VOID SpecialReaderExec(DWORD readerId) {
     InterlockedIncrement(&g_extReaders);
+    WaitForSingleObject(g_semTurnstileReaders, INFINITE);
     WaitForSingleObject(g_semReaders, INFINITE);
     WaitForSingleObject(g_readMutex, INFINITE);
     g_countReaders++;
@@ -91,34 +93,29 @@ VOID SpecialReaderExec(DWORD readerId) {
     InterlockedIncrement(&g_reads);
     WaitForSingleObject(g_readMutex, INFINITE);
     g_countReaders--;
-    if (g_extWriters > 0)
-        ReleaseSemaphore(g_semWriters, 1, NULL);
-    else
-        ReleaseSemaphore(g_semReaders, 1, NULL);
+    ReleaseSemaphore(g_semReaders, 1, NULL);
     if (g_countReaders == 0) {
         ReleaseSemaphore(g_rwMutex, 1, NULL);
 #ifdef DEBUG
         printf("[DEBUG] SpecialReader::RWLock Release.\n");
 #endif
+        if (g_extWriters > 0)
+            ReleaseSemaphore(g_semTurnstileWriters, g_numWriters, NULL);
+        else
+            ReleaseSemaphore(g_semTurnstileReaders, g_numReaders, NULL);
     }
     ReleaseMutex(g_readMutex);
     InterlockedDecrement(&g_extReaders);
 }
 
 DWORD WINAPI SpecialReaderFunc(LPVOID param) {
-    DWORD readerId = (DWORD) param;
+    DWORD readerId = (DWORD)param;
     LONG i;
 
     printf("[INFO] SpecialReader::Enter with id %u.\n", readerId);
 
-    while (TRUE) {
-        i = InterlockedIncrement(&g_counter);
-        if (i > g_n) {
-            InterlockedDecrement(&g_counter);
-            break; 
-        }
+    for (i = 0; i < g_n; ++i)
         SpecialReaderExec(readerId);
-    }
 
     printf("[INFO] SpecialReader:: Exit with id %u.\n", readerId);
     return 0;
@@ -126,6 +123,7 @@ DWORD WINAPI SpecialReaderFunc(LPVOID param) {
 
 VOID SpecialWriterExec(DWORD writerId) {
     InterlockedIncrement(&g_extWriters);
+    WaitForSingleObject(g_semTurnstileWriters, INFINITE);
     WaitForSingleObject(g_semWriters, INFINITE);
     WaitForSingleObject(g_writeMutex, INFINITE);
     g_countWriters++;
@@ -144,15 +142,16 @@ VOID SpecialWriterExec(DWORD writerId) {
     InterlockedIncrement(&g_writes);
     WaitForSingleObject(g_writeMutex, INFINITE);
     g_countWriters--;
-    if (g_extReaders > 0)
-        ReleaseSemaphore(g_semReaders, 1, NULL);
-    else
-        ReleaseSemaphore(g_semWriters, 1, NULL);
+    ReleaseSemaphore(g_semWriters, 1, NULL);
     if (g_countWriters == 0) {
         ReleaseSemaphore(g_rwMutex, 1, NULL);
 #ifdef DEBUG
         printf("[DEBUG] SpecialWriter::RWLock Release.\n");
 #endif
+        if (g_extReaders > 0)
+            ReleaseSemaphore(g_semTurnstileReaders, g_numReaders, NULL);
+        else
+            ReleaseSemaphore(g_semTurnstileWriters, g_numWriters, NULL);
     }
     ReleaseMutex(g_writeMutex);
     InterlockedDecrement(&g_extWriters);
@@ -164,14 +163,8 @@ DWORD WINAPI SpecialWriterFunc(LPVOID param) {
 
     printf("[INFO] SpecialWriter::Enter with id %u.\n", writerId);
 
-    while (TRUE) {
-        i = InterlockedIncrement(&g_counter);
-        if (i > g_n) {
-            InterlockedDecrement(&g_counter);
-            break; 
-        }
+    for (i = 0; i < g_n; ++i)
         SpecialWriterExec(writerId);
-    }
 
     printf("[INFO] SpecialWriter:: Exit with id %u.\n", writerId);
     return 0;
@@ -186,7 +179,6 @@ int __cdecl main() {
     INT i;
 
     HANDLE *hReaders, *hWriters;
-    INT numReaders, numWriters;
 
     szArglist = CommandLineToArgvW(GetCommandLineW(), &nArgs);
     if (szArglist == NULL)
@@ -207,20 +199,23 @@ int __cdecl main() {
         return 0;
     }
 
-    numReaders = StrToIntW(szArglist[1]);
-    numWriters = StrToIntW(szArglist[2]);
+    g_numReaders = StrToIntW(szArglist[1]);
+    g_numWriters = StrToIntW(szArglist[2]);
     g_n = StrToIntW(szArglist[3]);
+    LocalFree(szArglist);
 
-    hReaders = (HANDLE*) LocalAlloc(LMEM_FIXED, sizeof(HANDLE) * numReaders);
-    hWriters = (HANDLE*) LocalAlloc(LMEM_FIXED, sizeof(HANDLE) * numWriters);
+    hReaders = (HANDLE*) LocalAlloc(LMEM_FIXED, sizeof(HANDLE) * g_numReaders);
+    hWriters = (HANDLE*) LocalAlloc(LMEM_FIXED, sizeof(HANDLE) * g_numWriters);
 
     g_rwMutex = CreateSemaphoreA(NULL, 1, 1, NULL);
     g_readMutex = CreateMutex(NULL, FALSE, NULL);
     g_writeMutex = CreateMutex(NULL, FALSE, NULL);
-    g_semReaders = CreateSemaphoreA(NULL, 2, 3, NULL);
-    g_semWriters = CreateSemaphoreA(NULL, 1, 3, NULL);
+    g_semReaders = CreateSemaphoreA(NULL, 3, 3, NULL);
+    g_semWriters = CreateSemaphoreA(NULL, 3, 3, NULL);
+    g_semTurnstileReaders = CreateSemaphoreA(NULL, g_numReaders, g_numReaders, NULL);
+    g_semTurnstileWriters = CreateSemaphoreA(NULL, g_numReaders > 0 ? 0 : g_numWriters, g_numWriters, NULL);
 
-    for (i = 0; i < numReaders; i++)
+    for (i = 0; i < g_numReaders; i++)
         hReaders[i] = CreateThread(NULL,
             0,
             (LPTHREAD_START_ROUTINE) SpecialReaderFunc, 
@@ -228,7 +223,7 @@ int __cdecl main() {
             0,
             NULL);
 
-    for (i = 0; i < numWriters; i++)
+    for (i = 0; i < g_numWriters; i++)
         hWriters[i] = CreateThread(NULL,
         0,
         (LPTHREAD_START_ROUTINE) SpecialWriterFunc, 
@@ -236,20 +231,26 @@ int __cdecl main() {
         0,
         NULL);
 
-    for (i = 0; i < numReaders; i++) 
-        WaitForSingleObject(hReaders[i], INFINITE);
+    WaitForMultipleObjects(g_numReaders, hReaders, TRUE, INFINITE);
+    WaitForMultipleObjects(g_numWriters, hWriters, TRUE, INFINITE);
 
-    for (i = 0; i < numWriters; i++) 
-        WaitForSingleObject(hWriters[i], INFINITE);
-
-    printf("[INFO] Completed %ld reads and %ld writes, for a total of %ld\n", g_reads, g_writes, g_counter);
+    printf("[INFO] Completed %ld reads and %ld writes, for a total of %ld\n", g_reads, g_writes, g_reads + g_writes);
 
     CloseHandle(g_rwMutex);
     CloseHandle(g_readMutex);
     CloseHandle(g_writeMutex);
     CloseHandle(g_semReaders);
     CloseHandle(g_semWriters);
-    LocalFree(szArglist);
+    CloseHandle(g_semTurnstileReaders);
+    CloseHandle(g_semTurnstileWriters);
+
+    for (i = 0; i < g_numReaders; i++)
+        CloseHandle(hReaders[i]);
+    for (i = 0; i < g_numWriters; i++)
+        CloseHandle(hWriters[i]);
+
+    LocalFree(hReaders);
+    LocalFree(hWriters);
     return 0;
 }
 
