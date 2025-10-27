@@ -49,7 +49,6 @@ void __stdcall printf(const char * format, ...) {
 #endif /* USE_STD */
 
 static HANDLE g_rwMutex = NULL;
-static HANDLE g_semActivity = NULL;
 static CRITICAL_SECTION g_critRead;
 static CRITICAL_SECTION g_critWrite;
 static LONG g_semReaders = 0;
@@ -61,18 +60,16 @@ VOID SpecialReaderExec(DWORD readerId) {
     EnterCriticalSection(&g_critRead);
     if (++g_semReaders == 1) {
         WaitForSingleObject(g_rwMutex, INFINITE);
-        /* lock acquired. re-allocate space */
-        while(ReleaseSemaphore(g_semActivity, 1, NULL));
+        printf("[DEBUG] SpecialReader::RWLock Acquire.\n");
     }
     LeaveCriticalSection(&g_critRead);
-    WaitForSingleObject(g_semActivity, INFINITE);
-    if (g_semWriters == 0)
-        ReleaseSemaphore(g_semActivity, 1, NULL);
     /* execute a reader */
     printf("[EXEC] SpecialReader::Execute with id %u.\n", readerId);
     EnterCriticalSection(&g_critRead);
-    if (--g_semReaders == 0)
+    if (--g_semReaders == 0) {
         ReleaseSemaphore(g_rwMutex, 1, NULL);
+        printf("[DEBUG] SpecialReader::RWLock Release.\n");
+    }
     LeaveCriticalSection(&g_critRead);
 }
 
@@ -94,18 +91,16 @@ VOID SpecialWriterExec(DWORD writerId) {
     EnterCriticalSection(&g_critWrite);
     if (++g_semWriters == 1) {
         WaitForSingleObject(g_rwMutex, INFINITE);
-        /* lock acquired. re-allocate space */
-        while(ReleaseSemaphore(g_semActivity, 1, NULL));
+        printf("[DEBUG] SpecialWriter::RWLock Acquire.\n");
     }
     LeaveCriticalSection(&g_critWrite);
-    WaitForSingleObject(g_semActivity, INFINITE);
-    if (g_semReaders == 0)
-        ReleaseSemaphore(g_semActivity, 1, NULL);
     /* execute a writer */
     printf("[EXEC] SpecialWriter::Execute with id %u.\n", writerId);
     EnterCriticalSection(&g_critWrite);
-    if (--g_semWriters == 0)
+    if (--g_semWriters == 0) {
         ReleaseSemaphore(g_rwMutex, 1, NULL);
+        printf("[DEBUG] SpecialReader::RWLock Release.\n");
+    }
     LeaveCriticalSection(&g_critWrite);
 }
 
@@ -160,7 +155,6 @@ int __cdecl main() {
     hWriters = (HANDLE*) LocalAlloc(LMEM_FIXED, sizeof(HANDLE) * numWriters);
 
     g_rwMutex = CreateSemaphoreA(NULL, 1, 1, NULL);
-    g_semActivity = CreateSemaphoreA(NULL, 3, 3, NULL);
     InitializeCriticalSection(&g_critRead);
     InitializeCriticalSection(&g_critWrite);
 
@@ -187,7 +181,6 @@ int __cdecl main() {
         WaitForSingleObject(hWriters[i], INFINITE);
 
     CloseHandle(g_rwMutex);
-    CloseHandle(g_semActivity);
     DeleteCriticalSection(&g_critRead);
     DeleteCriticalSection(&g_critWrite);
     LocalFree(szArglist);
