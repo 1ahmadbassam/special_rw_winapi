@@ -1,14 +1,14 @@
 #include <Windows.h>
 #include <shlwapi.h>
 
+VOID WINAPI Exit(VOID);
+
 /* remove dependency on C std */
 #ifndef USE_STD
 #include <stdarg.h>
 
 static PHANDLE g_stdout = NULL;
 static PHANDLE g_stderr = NULL;
-
-VOID WINAPI Exit(VOID);
 
 VOID WINAPI InitializeHelpers(VOID) {
     if (g_stdout == NULL)
@@ -208,8 +208,8 @@ int __cdecl main() {
     hWriters = (HANDLE*) LocalAlloc(LMEM_FIXED, sizeof(HANDLE) * g_numWriters);
 
     g_rwMutex = CreateSemaphoreA(NULL, 1, 1, NULL);
-    g_readMutex = CreateMutex(NULL, FALSE, NULL);
-    g_writeMutex = CreateMutex(NULL, FALSE, NULL);
+    g_readMutex = CreateMutexA(NULL, FALSE, NULL);
+    g_writeMutex = CreateMutexA(NULL, FALSE, NULL);
     g_semReaders = CreateSemaphoreA(NULL, 3, 3, NULL);
     g_semWriters = CreateSemaphoreA(NULL, 3, 3, NULL);
     g_semTurnstileReaders = CreateSemaphoreA(NULL, g_numReaders, g_numReaders, NULL);
